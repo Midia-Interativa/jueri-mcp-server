@@ -13,6 +13,7 @@ Ele expoe 8 ferramentas MCP que chamam a API oficial do Jueri
 |---|---|
 | `listar_pecas` | `GET /produto` |
 | `buscar_peca` | `GET /produto/{id}` |
+| `listar_categorias_pecas` | `GET /produto/categoria` |
 | `listar_consultoras` | `GET /revendedor` |
 | `buscar_consultora` | `GET /revendedor/{id}` |
 | `listar_niveis_consultora` | `GET /revendedor/nivel` |

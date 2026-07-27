@@ -129,6 +129,25 @@ function buildServer() {
   );
 
   server.registerTool(
+    "listar_categorias_pecas",
+    {
+      title: "Listar categorias de pecas (produtos)",
+      description:
+        "Lista as categorias de pecas/produtos cadastradas no Jueri (ex: Anel, Brinco, Colar), " +
+        "retornando id e nome de cada uma. Use para traduzir o fk_categoria_id de uma peca em um nome legivel.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const { data } = await jueriApi.get("/produto/categoria");
+        return textResult(data);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "buscar_peca",
     {
       title: "Buscar peca (produto) por ID",
