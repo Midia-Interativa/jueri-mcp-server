@@ -37,7 +37,7 @@ const jueriApi = axios.create({
     "Content-Type": "application/json",
     Accept: "application/json",
   },
-  timeout: 15000,
+  timeout: 45000,
 });
 
 // Remove chaves com valor undefined antes de mandar como query params.
@@ -50,6 +50,14 @@ function cleanParams(obj) {
 }
 
 function formatError(err) {
+  console.error(
+    "[jueri-mcp] erro na chamada a API do Jueri:",
+    "code=" + err.code,
+    "message=" + err.message,
+    err.response
+      ? "status=" + err.response.status + " data=" + JSON.stringify(err.response.data)
+      : "(sem resposta HTTP)"
+  );
   if (err.response) {
     return `Jueri API respondeu ${err.response.status}: ${JSON.stringify(
       err.response.data
