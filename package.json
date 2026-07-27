@@ -1,0 +1,19 @@
+{
+  "name": "jueri-mcp-server",
+  "version": "1.0.0",
+  "description": "Servidor MCP customizado que conecta o Claude ao sistema de gestao Jueri (semijoias/consignacao) via API REST.",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "axios": "^1.7.7",
+    "express": "^4.21.0",
+    "zod": "^3.23.8"
+  }
+}
