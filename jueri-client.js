@@ -20,16 +20,25 @@ function createJueriClient({ apiBaseUrl, apiToken, apiTimeoutMs }) {
       const response = await api.request({
         ...request,
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-        ...(file ? { responseType: "arraybuffer", headers: { Accept: "application/pdf, application/json" } } : {}),
+        responseType: file ? "arraybuffer" : "text",
+        ...(file ? { headers: { Accept: "application/pdf, application/json" } } : {}),
       });
 
+      const type = response.headers["content-type"]?.split(";")[0].trim().toLowerCase();
       if (file) {
-        const type = response.headers["content-type"]?.split(";")[0];
         if (type !== "application/pdf") throw new ToolInputError("A API não retornou o PDF solicitado.");
         return { tipo: type, base64: Buffer.from(response.data).toString("base64") };
       }
 
-      return response.data === "" ? { status: response.status } : response.data;
+      if (response.data === "") return { status: response.status };
+      if (type !== "application/json" && !type?.endsWith("+json")) {
+        throw new ToolInputError("A API Jueri retornou um formato diferente de JSON.");
+      }
+      try {
+        return JSON.parse(response.data);
+      } catch {
+        throw new ToolInputError("A API Jueri retornou JSON inválido.");
+      }
     },
   };
 }

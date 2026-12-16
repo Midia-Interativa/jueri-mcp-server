@@ -34,6 +34,15 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
     if (req.url.endsWith("/pdf/promissoria")) {
       res.writeHead(200, { "Content-Type": "application/pdf" });
       res.end("fake-pdf");
+    } else if (req.url.endsWith("/produto/997")) {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html>unexpected upstream content</html>");
+    } else if (req.url.endsWith("/produto/998")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{malformed upstream content");
+    } else if (req.method === "DELETE") {
+      res.writeHead(204);
+      res.end();
     } else if (req.url.endsWith("/produto/999")) {
       res.writeHead(422, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ message: "sensitive upstream data", token: "mock-jueri-token" }));
@@ -105,6 +114,15 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   assert.deepEqual(JSON.parse(requests[1].body), { id: 42 });
   assert.match(requests[3].contentType, /^multipart\/form-data; boundary=/);
   assert.match(requests[3].body, /name="fotos_adicionais\[\]"; filename="sample.png"/);
+
+  for (const [id, message] of [[997, /diferente de JSON/], [998, /JSON inválido/]]) {
+    const invalid = await call("buscar_peca", { id });
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0].text, message);
+    assert.doesNotMatch(invalid.content[0].text, /upstream content/);
+  }
+  const removed = await call("delete_produto_id", { id: 42, confirmar: true });
+  assert.deepEqual(JSON.parse(removed.content[0].text), { status: 204 });
 
   const failure = await call("buscar_peca", { id: 999 });
   assert.equal(failure.isError, true);
