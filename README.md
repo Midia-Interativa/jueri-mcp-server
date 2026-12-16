@@ -32,10 +32,15 @@ Use Node.js 26 em produção. A CI também testa Node.js 22 e 24. Gere o token e
 ```sh
 npm ci
 cp .env.example .env
+```
+
+Preencha `JUERI_TOKEN` e `MCP_SHARED_SECRET` no `.env`. Informe em `JUERI_CLIENTE_SISTEMA` o ID da empresa à qual o token tem acesso. Em seguida, inicie o servidor.
+
+```sh
 node --env-file=.env server.js
 ```
 
-Preencha as credenciais no `.env` antes de iniciar. Configure o cliente para enviar `Authorization: Bearer <MCP_SHARED_SECRET>` e apontar para a URL do servidor com `/mcp`. Clientes sem cabeçalho `Origin` podem conectar normalmente. Quando presente, a origem precisa corresponder a uma entrada da lista configurada. [Especificação do transporte MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+Configure o cliente para enviar `Authorization: Bearer <MCP_SHARED_SECRET>` e apontar para a URL do servidor com `/mcp`. Clientes sem cabeçalho `Origin` podem conectar normalmente. Quando presente, a origem precisa corresponder a uma entrada da lista configurada. [Especificação do transporte MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
 
 Cada instância atende uma empresa usando um token de integração Jueri. Use a instância com um conector confiável ou com clientes que possam compartilhar exatamente o mesmo nível de acesso. O segredo do conector é validado a cada chamada e o servidor usa a credencial Jueri separada nas chamadas à API. A autenticação por segredo compartilhado não implementa OAuth por usuário ou cliente. [Especificação de autorização MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
 
@@ -43,12 +48,17 @@ Cada instância atende uma empresa usando um token de integração Jueri. Use a 
 
 ```sh
 docker build -t jueri-mcp-server .
-docker run --rm --env-file .env -p 127.0.0.1:3000:3000 jueri-mcp-server
+docker run --rm --env-file .env -e HOST=0.0.0.0 -e PORT=3000 \
+  -p 127.0.0.1:3000:3000 jueri-mcp-server
 ```
 
 Em hospedagem pública, termine TLS no proxy ou no provedor de hospedagem. Use `GET /healthz` para verificar o processo e `GET /readyz` para verificar se ele está aceitando chamadas. A prontidão é local ao servidor MCP. O processo encerra conexões abertas após até 30 segundos durante o desligamento. [Express sobre health checks e desligamento](https://expressjs.com/en/advanced/healthcheck-graceful-shutdown/)
 
 Os logs JSON incluem ID da requisição, status e duração. O servidor evita registrar credenciais e corpos de requisição ou resposta. Operações de escrita são enviadas uma vez. Se uma chamada expirar, confirme o estado no Jueri antes de reenviá-la.
+
+## Verificação
+
+Com o servidor iniciado, `curl --fail http://127.0.0.1:3000/readyz` deve retornar `{"status":"ready"}`. Depois conecte um cliente MCP e liste as ferramentas. Na configuração padrão, a lista tem 43 consultas. Por fim, chame `get_status` para verificar o token e a comunicação com o Jueri.
 
 ## Testes
 
