@@ -17,7 +17,7 @@ Use Node.js 26 em produção. A CI também testa Node.js 22 e 24. Gere o token e
 | Variável | Padrão | Uso |
 |---|---|---|
 | `JUERI_TOKEN` | Obrigatória | Token da API Jueri com as permissões necessárias |
-| `MCP_SHARED_SECRET` | Obrigatória | Segredo do conector com pelo menos 32 caracteres, distinto do token Jueri |
+| `MCP_SHARED_SECRET` | Obrigatória | Segredo do conector com pelo menos 32 caracteres, distinto do token Jueri. Gere um valor no [RandomKeygen](https://randomkeygen.com/api-key). |
 | `JUERI_CLIENTE_SISTEMA` | `1` | ID da empresa autorizada pelo token |
 | `JUERI_BASE_URL` | `https://jueri.com.br/sis` | URL HTTPS do Jueri. HTTP é aceito para testes em loopback |
 | `HOST` | `127.0.0.1` | Endereço de escuta. Use `0.0.0.0` em um contêiner ou serviço gerenciado |
@@ -48,7 +48,7 @@ Cada instância atende uma empresa usando um token de integração Jueri. Use a 
 
 ### Render
 
-1. No Render, crie um **Web Service** conectado ao repositório [Midia-Interativa/jueri-mcp-server](https://github.com/Midia-Interativa/jueri-mcp-server). Selecione a branch `main` e o runtime **Docker**.
+1. No [Render](https://dashboard.render.com/), crie um **Web Service** conectado ao repositório [Midia-Interativa/jueri-mcp-server](https://github.com/Midia-Interativa/jueri-mcp-server). Selecione a branch `main` e o runtime **Docker**.
 2. Use o `Dockerfile` da raiz e mantenha o comando padrão da imagem. Em **Environment**, adicione `JUERI_TOKEN`, `MCP_SHARED_SECRET` e o `JUERI_CLIENTE_SISTEMA` autorizado pelo token. Defina `HOST=0.0.0.0` e `PORT=3000`.
 3. Em **Advanced**, configure **Health Check Path** como `/readyz` e inicie o deploy. Guarde os segredos nas variáveis do serviço. O `.env` local fica fora do repositório e da imagem.
 4. Quando o serviço estiver ativo, confirme que `https://SEU-SERVICO.onrender.com/readyz` retorna `{"status":"ready"}`. Use `https://SEU-SERVICO.onrender.com/mcp` como URL do conector.
