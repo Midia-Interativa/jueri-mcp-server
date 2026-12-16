@@ -8,7 +8,7 @@ Para uploads, envie `imagem: {nome, base64}` ou uma lista desses objetos em `fot
 
 ## Configuração
 
-Use Node.js 26 em produção. A CI também testa Node.js 22 e 24. Gere o token em **Jueri → Configurações → API**.
+Use Node.js 26 em produção. A CI também testa Node.js 22 e 24. Gere o token em **Jueri → Configuração → Tokens**.
 
 | Variável | Padrão | Uso |
 |---|---|---|
