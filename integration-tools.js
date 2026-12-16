@@ -9,11 +9,46 @@ const fileInput = z.object({
   base64: z.string().max(Math.ceil((5 * 1024 * 1024) / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
 });
 const jsonObject = z.record(z.string(), z.unknown());
+const requestFields = jsonObject.refine(
+  value => Object.keys(value).every(key =>
+    !/[\u0000-\u001f]/.test(key) && key.trimStart().split("[", 1)[0].replace(/[ .]/g, "_") !== "_method",
+  ),
+  "A requisição contém um nome de campo reservado ou inválido.",
+);
 
 const aliases = legacyTools(digits);
 
 function toolName(method, path) {
   return `${method.toLowerCase()}${path.replace(/[^a-z0-9]+/g, "_").replace(/_$/, "")}`;
+}
+
+function selectIntegrationEndpoints({ readTools, writeTools }) {
+  for (const [names, readOnly, variable] of [
+    [readTools, true, "MCP_READ_TOOLS"],
+    [writeTools, false, "MCP_WRITE_TOOLS"],
+  ]) {
+    if (names === null) continue;
+    const available = new Set(endpoints
+      .filter(endpoint => (endpoint.method === "GET") === readOnly)
+      .map(endpoint => endpointName(endpoint)));
+    if ([...names].some(name => !available.has(name))) {
+      throw new Error(`${variable} contém uma ferramenta desconhecida ou incompatível com a operação.`);
+    }
+  }
+
+  return endpoints.filter(endpoint => {
+    const allowed = endpoint.method === "GET" ? readTools : writeTools;
+    return allowed === null || allowed.has(endpointName(endpoint));
+  });
+}
+
+function endpointName({ method, path }) {
+  return (method === "GET" ? aliases[path]?.name : undefined) ?? toolName(method, path);
+}
+
+function omitWebhookSecrets(key, value) {
+  if (key === "chave" || key === "url") return undefined;
+  return value;
 }
 
 function uploadData(field, files) {
@@ -28,18 +63,19 @@ function uploadData(field, files) {
   return form;
 }
 
-function registerIntegrationTools(server, api, requestSignal, log) {
-  for (const endpoint of endpoints) {
+function registerIntegrationTools(server, api, requestSignal, log, enabledEndpoints) {
+  for (const endpoint of enabledEndpoints) {
     const { method, path, summary, queryFields, requiredBodyFields, upload, file } = endpoint;
     const readOnly = method === "GET";
     const alias = readOnly ? aliases[path] : undefined;
+    const name = endpointName(endpoint);
 
     const inputSchema = {};
     for (const [, name] of path.matchAll(/\{([^}]+)\}/g)) {
       inputSchema[name] = name === "foto" ? z.string().regex(/^[\w-]+$/) : digits;
     }
     if (!readOnly) inputSchema.confirmar = z.literal(true).describe("Confirme com o usuário antes de enviar uma operação de escrita.");
-    inputSchema.query = jsonObject.optional().describe(queryFields?.length
+    inputSchema.query = requestFields.optional().describe(queryFields?.length
       ? `Parâmetros de consulta. Campos documentados: ${queryFields.join(", ")}.` : "Parâmetros de consulta da API.");
 
     if (upload === "imagem") {
@@ -47,11 +83,11 @@ function registerIntegrationTools(server, api, requestSignal, log) {
     } else if (upload) {
       inputSchema.fotos_adicionais = z.array(fileInput).min(1).max(5).describe("Imagens adicionais em base64.");
     } else if (!readOnly) {
-      inputSchema.dados = jsonObject.optional().describe(requiredBodyFields?.length
+      inputSchema.dados = requestFields.optional().describe(requiredBodyFields?.length
         ? `Corpo JSON. Campos obrigatórios documentados: ${requiredBodyFields.join(", ")}.` : "Corpo JSON conforme o contrato do endpoint.");
     }
 
-    server.registerTool(alias?.name ?? toolName(method, path), {
+    server.registerTool(name, {
       title: alias?.title ?? summary ?? `${method} ${path}`,
       description: alias?.description ?? [
         `${method} ${path} da API Jueri.`,
@@ -69,10 +105,11 @@ function registerIntegrationTools(server, api, requestSignal, log) {
           : args.query;
         const signal = AbortSignal.any([requestSignal, extra.signal]);
         const result = await api.request({ method, url, params, data, file, signal });
-        return { content: [{ type: "text", text: JSON.stringify(result ?? null, null, 2) }] };
+        const mask = readOnly && (path === "/webhook" || path === "/webhook/{id}") ? omitWebhookSecrets : null;
+        return { content: [{ type: "text", text: JSON.stringify(result ?? null, mask, 2) }] };
       } catch (error) {
         log("jueri_request_failed", {
-          tool: alias?.name ?? toolName(method, path),
+          tool: name,
           status: error.response?.status,
           canceled: error.code === "ERR_CANCELED",
         });
@@ -82,4 +119,4 @@ function registerIntegrationTools(server, api, requestSignal, log) {
   }
 }
 
-module.exports = { endpoints, registerIntegrationTools, toolName };
+module.exports = { endpoints, registerIntegrationTools, selectIntegrationEndpoints, toolName };

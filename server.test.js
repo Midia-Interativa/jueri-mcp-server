@@ -4,10 +4,15 @@ const http = require("node:http");
 const test = require("node:test");
 const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { StreamableHTTPClientTransport } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
-const { endpoints, toolName } = require("./integration-tools");
+const { endpoints } = require("./integration-tools");
 const { version } = require("./package.json");
 const { readConfig } = require("./config");
 const { createApp } = require("./server");
+
+const connectorSecret = "test-only-mcp-secret-with-32-characters";
+const authHeader = `Bearer ${connectorSecret}`;
+const readEndpoints = endpoints.filter(route => route.method === "GET");
+const allowedWrites = ["post_pedido", "post_produto_id_fotos_adicionais", "delete_produto_id"];
 
 async function listen(server, t) {
   server.listen(0, "127.0.0.1");
@@ -34,6 +39,10 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
     if (req.url.endsWith("/pdf/promissoria")) {
       res.writeHead(200, { "Content-Type": "application/pdf" });
       res.end("fake-pdf");
+    } else if (req.url.endsWith("/webhook/42") || req.url.endsWith("/webhook")) {
+      const webhook = { id: 42, nome: "Teste", chave: "test-signing-key", url: "https://mock.example/restricted" };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(req.url.endsWith("/42") ? webhook : { data: [webhook], total: 1 }));
     } else if (req.url.endsWith("/produto/997")) {
       res.writeHead(200, { "Content-Type": "text/html" });
       res.end("<html>unexpected upstream content</html>");
@@ -55,13 +64,14 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   const config = readConfig({
     JUERI_BASE_URL: await listen(fakeJueri, t),
     JUERI_TOKEN: "mock-jueri-token",
-    MCP_SHARED_SECRET: "mock-mcp-secret",
+    MCP_SHARED_SECRET: connectorSecret,
+    MCP_WRITE_TOOLS: allowedWrites.join(","),
   });
   const logs = [];
   const { app, drain } = createApp(config, (event, fields) => logs.push({ event, ...fields }));
   const base = await listen(http.createServer(app), t);
   const url = new URL("/mcp", base);
-  const headers = { Authorization: "Bearer mock-mcp-secret", "Content-Type": "application/json" };
+  const headers = { Authorization: authHeader, "Content-Type": "application/json" };
   const rejected = await fetch(url, { method: "POST" });
   assert.equal(rejected.status, 401);
   assert.equal((await fetch(url, { method: "POST", headers: { ...headers, Origin: "https://other.example" } })).status, 403);
@@ -72,27 +82,38 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   const client = new Client({ name: "mock-client", version });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(url, {
-    requestInit: { headers: { Authorization: "Bearer mock-mcp-secret" } },
+    requestInit: { headers: { Authorization: authHeader } },
   }));
   const { tools } = await client.listTools();
-  assert.equal(tools.length, endpoints.length);
+  assert.equal(tools.length, readEndpoints.length + allowedWrites.length);
   const actual = new Set(tools.map(tool => tool.name));
-  assert.equal(actual.size, endpoints.length);
+  assert.equal(actual.size, tools.length);
   for (const name of legacyTools) assert(actual.has(name), name);
   for (const name of [
     "get_cliente_sistema", "get_garantia", "post_jueripay_cobranca",
     "put_pedido_id_pre_baixa", "get_ticket", "put_usuario_id",
-    "post_jueriapp_auth", "get_nota_fiscal_id_download_xml",
+    "post_jueriapp_auth", "get_nota_fiscal_id_download_xml", "get_webhook_id_logs",
+    "put_usuario_senha", "post_webhook", "put_webhook_id", "post_produto",
   ]) assert(!actual.has(name), name);
   assert.equal(tools.find(tool => tool.name === "get_financeiro_contas_pagar").annotations.readOnlyHint, true);
-  for (const route of endpoints.filter(route => route.method !== "GET")) {
-    const tool = tools.find(tool => tool.name === toolName(route.method, route.path));
-    assert(tool?.inputSchema.required.includes("confirmar"), route.path);
+  for (const name of allowedWrites) {
+    const tool = tools.find(tool => tool.name === name);
+    assert(tool?.inputSchema.required.includes("confirmar"), name);
   }
 
   const call = (name, args) => client.callTool({ name, arguments: args });
   assert.equal((await call("post_pedido", { dados: { id: 42 } })).isError, true);
   assert.equal((await call("buscar_peca", { id: "invalid" })).isError, true);
+  assert.equal((await call("post_produto", { confirmar: true })).isError, true);
+  for (const field of ["dados", "query"]) {
+    const invalid = await call("post_pedido", { confirmar: true, [field]: { _method: "reserved" } });
+    assert.equal(invalid.isError, true);
+  }
+
+  const batch = await fetch(url, {
+    method: "POST", headers, body: JSON.stringify([{ jsonrpc: "2.0", id: 42, method: "tools/list" }]),
+  });
+  assert.equal(batch.status, 400);
   assert.equal(requests.length, 0);
 
   assert.equal((await call("get_financeiro_contas_pagar", { query: { page: 2 } })).isError, undefined);
@@ -124,20 +145,30 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   const removed = await call("delete_produto_id", { id: 42, confirmar: true });
   assert.deepEqual(JSON.parse(removed.content[0].text), { status: 204 });
 
+  const webhook = await call("get_webhook_id", { id: 42 });
+  const webhooks = await call("get_webhook", {});
+  assert.deepEqual(JSON.parse(webhook.content[0].text), { id: 42, nome: "Teste" });
+  assert.deepEqual(JSON.parse(webhooks.content[0].text), { data: [{ id: 42, nome: "Teste" }], total: 1 });
+
   const failure = await call("buscar_peca", { id: 999 });
   assert.equal(failure.isError, true);
   assert.match(failure.content[0].text, /rejeitou os dados/);
   assert.doesNotMatch(failure.content[0].text, /sensitive upstream data|mock-jueri-token/);
-  assert.doesNotMatch(JSON.stringify(logs), /mock-mcp-secret|mock-jueri-token|sensitive upstream data/);
+  assert(!JSON.stringify(logs).includes(connectorSecret));
+  assert.doesNotMatch(JSON.stringify(logs), /mock-jueri-token|sensitive upstream data|test-signing-key|restricted/);
   drain();
   assert.equal((await fetch(`${base}/readyz`)).status, 503);
   assert.equal((await fetch(url, { method: "POST", headers })).status, 503);
 });
 
 test("startup validates credentials, tenant, upstream URL and allowed origins", () => {
-  const env = { JUERI_TOKEN: "token", MCP_SHARED_SECRET: "secret" };
+  const env = { JUERI_TOKEN: "token", MCP_SHARED_SECRET: connectorSecret };
   assert.throws(() => readConfig({}), /JUERI_TOKEN e MCP_SHARED_SECRET/);
   assert.throws(() => readConfig({ ...env, MCP_SHARED_SECRET: "token" }), /diferente/);
+  assert.throws(() => readConfig({ ...env, MCP_SHARED_SECRET: "short" }), /32 caracteres/);
+  for (const disallowed of ["*", "get_status", "put_usuario_senha"]) {
+    assert.throws(() => createApp(readConfig({ ...env, MCP_WRITE_TOOLS: disallowed })), /desconhecida/);
+  }
   assert.throws(() => readConfig({ ...env, JUERI_CLIENTE_SISTEMA: "0" }), /JUERI_CLIENTE_SISTEMA/);
   assert.throws(() => readConfig({ ...env, JUERI_BASE_URL: "http://jueri.example" }), /HTTPS/);
   assert.throws(() => readConfig({ ...env, MCP_ALLOWED_ORIGINS: "https://mcp.example/path" }), /sem caminhos/);
@@ -156,14 +187,15 @@ test("bounds concurrent work and cancels an upstream call at its deadline", asyn
   const config = readConfig({
     JUERI_BASE_URL: await listen(upstream, t),
     JUERI_TOKEN: "mock-jueri-token",
-    MCP_SHARED_SECRET: "mock-mcp-secret",
+    MCP_SHARED_SECRET: connectorSecret,
     MCP_ALLOWED_ORIGINS: "https://connector.example",
     JUERI_TIMEOUT_MS: "1000",
     MCP_MAX_ACTIVE_REQUESTS: "1",
+    MCP_READ_TOOLS: "get_status",
   });
   const { app } = createApp(config, () => {});
   const url = new URL("/mcp", await listen(http.createServer(app), t));
-  const headers = { Authorization: "Bearer mock-mcp-secret", Origin: "https://connector.example" };
+  const headers = { Authorization: authHeader, Origin: "https://connector.example" };
   const client = new Client({ name: "mock-client", version });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
@@ -180,5 +212,9 @@ test("bounds concurrent work and cancels an upstream call at its deadline", asyn
   const result = await pending;
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /tempo limite/);
-  assert.equal((await client.listTools()).tools.length, endpoints.length);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.name), ["get_status"]);
+  assert(tools.every(tool => tool.annotations.readOnlyHint));
+  assert.equal((await client.callTool({ name: "post_pedido", arguments: { confirmar: true } })).isError, true);
+  assert.equal((await client.callTool({ name: "listar_pecas", arguments: {} })).isError, true);
 });

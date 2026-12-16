@@ -5,7 +5,7 @@ const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
 const { readConfig } = require("./config");
 const { createJueriClient } = require("./jueri-client");
-const { registerIntegrationTools } = require("./integration-tools");
+const { registerIntegrationTools, selectIntegrationEndpoints } = require("./integration-tools");
 const { name, version } = require("./package.json");
 
 function log(event, fields = {}) {
@@ -23,6 +23,8 @@ function rpcError(res, status, message) {
 function createApp(config, logger = log) {
   const app = express();
   const api = createJueriClient(config);
+  const enabledEndpoints = selectIntegrationEndpoints(config);
+  const bodyLimit = enabledEndpoints.some(endpoint => endpoint.upload) ? "35mb" : "1mb";
   const expectedAuth = digest(`Bearer ${config.sharedSecret}`);
   let ready = true;
   let activeRequests = 0;
@@ -59,7 +61,10 @@ function createApp(config, logger = log) {
     activeRequests++;
     res.once("close", () => { activeRequests--; });
     next();
-  }, express.json({ limit: "35mb", inflate: false }), async (req, res) => {
+  }, express.json({ limit: bodyLimit, inflate: false }), async (req, res) => {
+    if (!req.body || Array.isArray(req.body) || typeof req.body !== "object") {
+      return rpcError(res, 400, "Expected one JSON-RPC message");
+    }
     const controller = new AbortController();
     const server = new McpServer({ name, version });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -70,7 +75,7 @@ function createApp(config, logger = log) {
     });
 
     const requestLog = (event, fields) => logger(event, { requestId: res.locals.requestId, ...fields });
-    registerIntegrationTools(server, api, controller.signal, requestLog);
+    registerIntegrationTools(server, api, controller.signal, requestLog, enabledEndpoints);
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   });

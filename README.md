@@ -1,8 +1,12 @@
 # Jueri MCP Server
 
-Conecta clientes MCP à API de integração do Jueri por Streamable HTTP em `/mcp`. O [catálogo de rotas](endpoints.json) contém 94 operações de consulta e escrita. O Jueri valida o acesso à empresa, os escopos do token e as permissões do usuário.
+Conecta clientes MCP à API de integração do Jueri por Streamable HTTP em `/mcp`. O [catálogo de rotas](endpoints.json) contém 90 operações. Por padrão, o servidor disponibiliza 43 ferramentas de consulta. O Jueri valida o acesso à empresa, os escopos do token e as permissões do usuário.
 
-As ferramentas originais, como `listar_pecas` e `buscar_pedido`, mantêm seus nomes e argumentos. As demais usam o método HTTP e a rota, como `get_financeiro_contas_receber` e `post_pedido`. Passe filtros em `query` e o corpo JSON em `dados` conforme a [documentação da API](https://jueri.com.br/sis/docs/). Operações de escrita exigem `confirmar: true` após a confirmação do usuário.
+As ferramentas originais, como `listar_pecas` e `buscar_pedido`, mantêm seus nomes e argumentos. As demais usam o método HTTP e a rota, como `get_financeiro_contas_receber` e `post_pedido`. Passe filtros em `query` e o corpo JSON em `dados` conforme a [documentação da API](https://jueri.com.br/sis/docs/). O operador precisa autorizar cada ferramenta de escrita em `MCP_WRITE_TOOLS`. Cada chamada autorizada exige `confirmar: true` após a confirmação do usuário.
+
+Para uma instalação voltada a estoque, por exemplo, use `MCP_READ_TOOLS=listar_pecas,buscar_peca` e um token Jueri com escopo de consulta de produtos. Gere o segredo do conector com `openssl rand -hex 32` e limite o acesso a clientes confiáveis. [Princípio do menor privilégio no MCP](https://modelcontextprotocol.io/docs/2025-11-25/tutorials/security/security_best_practices)
+
+Alterações de senha, criação e edição de webhooks e leitura de logs brutos de webhooks ficam no Jueri. O MCP omite a chave de assinatura e a URL de destino nas consultas de webhooks.
 
 Para uploads, envie `imagem: {nome, base64}` ou uma lista desses objetos em `fotos_adicionais`. Cada arquivo pode ter até 5 MiB. PDFs de pedidos são retornados em base64. Use `get_nota_fiscal_id_links` para obter os links assinados dos arquivos fiscais.
 
@@ -13,11 +17,13 @@ Use Node.js 26 em produção. A CI também testa Node.js 22 e 24. Gere o token e
 | Variável | Padrão | Uso |
 |---|---|---|
 | `JUERI_TOKEN` | Obrigatória | Token da API Jueri com as permissões necessárias |
-| `MCP_SHARED_SECRET` | Obrigatória | Segredo do conector, distinto do token Jueri |
+| `MCP_SHARED_SECRET` | Obrigatória | Segredo do conector com pelo menos 32 caracteres, distinto do token Jueri |
 | `JUERI_CLIENTE_SISTEMA` | `1` | ID da empresa autorizada pelo token |
 | `JUERI_BASE_URL` | `https://jueri.com.br/sis` | URL HTTPS do Jueri. HTTP é aceito para testes em loopback |
 | `HOST` | `127.0.0.1` | Endereço de escuta. Use `0.0.0.0` em um contêiner ou serviço gerenciado |
 | `PORT` | `3000` | Porta HTTP |
+| `MCP_READ_TOOLS` | Todas as consultas | Nomes exatos das ferramentas de consulta, separados por vírgula |
+| `MCP_WRITE_TOOLS` | Vazia | Nomes exatos das ferramentas de escrita, separados por vírgula |
 | `MCP_ALLOWED_ORIGINS` | Vazia | Origens separadas por vírgula para clientes que enviam `Origin` |
 | `JUERI_TIMEOUT_MS` | `45000` | Prazo total de uma chamada à API |
 | `MCP_MAX_ACTIVE_REQUESTS` | `8` | Limite de chamadas MCP simultâneas por processo |

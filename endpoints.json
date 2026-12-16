@@ -81,16 +81,12 @@
   {"method": "GET", "path": "/transportadora/{id}"},
   {"method": "PUT", "path": "/transportadora/{id}"},
   {"method": "GET", "path": "/usuario"},
-  {"method": "PUT", "path": "/usuario/senha"},
   {"method": "GET", "path": "/usuario/{id}"},
   {"method": "GET", "path": "/venda", "summary": "Listagem de Vendas", "queryFields": ["search", "codigo", "status", "data_criacao_inicial", "data_criacao_final", "data_alteracao_inicial", "data_alteracao_final", "page", "per_page"]},
   {"method": "POST", "path": "/venda", "summary": "Criar uma Venda", "requiredBodyFields": ["comprador", "forma_pagamento"]},
   {"method": "GET", "path": "/venda/{id}", "summary": "Visualizar Venda"},
   {"method": "PUT", "path": "/venda/{id}/cancelar", "summary": "Cancelar uma venda"},
   {"method": "GET", "path": "/webhook", "summary": "Listagem de Webhooks", "queryFields": ["search", "data_criacao_inicial", "data_criacao_final", "page", "per_page"]},
-  {"method": "POST", "path": "/webhook", "summary": "Criar Webhook", "requiredBodyFields": ["nome", "url", "chave", "fk_status_id"]},
   {"method": "DELETE", "path": "/webhook/{id}", "summary": "Cancelar Webhook"},
-  {"method": "GET", "path": "/webhook/{id}", "summary": "Visualizar Webhook"},
-  {"method": "PUT", "path": "/webhook/{id}", "summary": "Atualizar Webhook", "requiredBodyFields": ["nome", "url", "chave", "fk_status_id"]},
-  {"method": "GET", "path": "/webhook/{id}/logs", "summary": "Listagem de Logs do Webhook", "queryFields": ["search", "data_inicial", "data_final", "page", "per_page"]}
+  {"method": "GET", "path": "/webhook/{id}", "summary": "Visualizar Webhook"}
 ]
