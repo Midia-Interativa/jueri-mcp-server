@@ -44,17 +44,60 @@ Configure o cliente para enviar `Authorization: Bearer <MCP_SHARED_SECRET>` e ap
 
 Cada instância atende uma empresa usando um token de integração Jueri. Use a instância com um conector confiável ou com clientes que possam compartilhar exatamente o mesmo nível de acesso. O segredo do conector é validado a cada chamada e o servidor usa a credencial Jueri separada nas chamadas à API. A autenticação por segredo compartilhado não implementa OAuth por usuário ou cliente. [Especificação de autorização MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
 
-## Contêiner
+## Deploy
+
+### Render
+
+1. No Render, crie um **Web Service** conectado ao repositório [Midia-Interativa/jueri-mcp-server](https://github.com/Midia-Interativa/jueri-mcp-server). Selecione a branch `main` e o runtime **Docker**.
+2. Use o `Dockerfile` da raiz e mantenha o comando padrão da imagem. Em **Environment**, adicione `JUERI_TOKEN`, `MCP_SHARED_SECRET` e o `JUERI_CLIENTE_SISTEMA` autorizado pelo token. Defina `HOST=0.0.0.0` e `PORT=3000`.
+3. Em **Advanced**, configure **Health Check Path** como `/readyz` e inicie o deploy. Guarde os segredos nas variáveis do serviço. O `.env` local fica fora do repositório e da imagem.
+4. Quando o serviço estiver ativo, confirme que `https://SEU-SERVICO.onrender.com/readyz` retorna `{"status":"ready"}`. Use `https://SEU-SERVICO.onrender.com/mcp` como URL do conector.
+
+[Deploy de serviços web com Docker no Render](https://render.com/docs/web-services)
+
+### Docker em um servidor próprio
 
 ```sh
 docker build -t jueri-mcp-server .
-docker run --rm --env-file .env -e HOST=0.0.0.0 -e PORT=3000 \
+docker run -d --name jueri-mcp-server --restart unless-stopped \
+  --env-file .env -e HOST=0.0.0.0 -e PORT=3000 \
   -p 127.0.0.1:3000:3000 jueri-mcp-server
 ```
 
-Em hospedagem pública, termine TLS no proxy ou no provedor de hospedagem. Use `GET /healthz` para verificar o processo e `GET /readyz` para verificar se ele está aceitando chamadas. A prontidão é local ao servidor MCP. O processo encerra conexões abertas após até 30 segundos durante o desligamento. [Express sobre health checks e desligamento](https://expressjs.com/en/advanced/healthcheck-graceful-shutdown/)
+No servidor próprio, configure um proxy reverso HTTPS para encaminhar as requisições a `127.0.0.1:3000`, preservando o caminho `/mcp` e o cabeçalho `Authorization`. Use a URL pública HTTPS com `/mcp` no Claude. Em hospedagem gerenciada, use o HTTPS do provedor. Use `GET /healthz` para verificar o processo e `GET /readyz` para verificar se ele está aceitando chamadas. A prontidão é local ao servidor MCP. O processo encerra conexões abertas após até 30 segundos durante o desligamento. [Express sobre health checks e desligamento](https://expressjs.com/en/advanced/healthcheck-graceful-shutdown/)
 
 Os logs JSON incluem ID da requisição, status e duração. O servidor evita registrar credenciais e corpos de requisição ou resposta. Operações de escrita são enviadas uma vez. Se uma chamada expirar, confirme o estado no Jueri antes de reenviá-la.
+
+## Conectar no Claude
+
+### Claude na web ou no aplicativo
+
+1. Abra **Connectors** e escolha **Add custom connector**. Em Team ou Enterprise, um administrador com permissão para adicionar conectores configura o serviço em **Organization settings → Connectors → Add → Custom → Web**.
+2. Informe um nome como **Jueri** e a URL pública completa, por exemplo `https://SEU-SERVICO.onrender.com/mcp`.
+3. Em **Sign-in method**, selecione **API key**. Cole o valor de `MCP_SHARED_SECRET` e escolha **Authorization: Bearer** em **Send as**. O Claude adiciona o prefixo `Bearer`.
+4. Adicione o conector. Selecione **Connect** quando solicitado e habilite **Jueri** em **Connectors** na conversa. Para verificar, peça ao Claude para chamar `get_status`.
+
+O conector recebe apenas `MCP_SHARED_SECRET`. Mantenha `JUERI_TOKEN` nas variáveis do servidor. Em uma organização, compartilhe o conector apenas com pessoas que podem usar as permissões desse token. [Conectores personalizados no Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+
+### Claude Code
+
+Adicione a entrada abaixo ao `.mcp.json` do projeto. Exporte `MCP_SHARED_SECRET` no ambiente em que o Claude Code será iniciado e substitua a URL pelo endereço do seu deploy.
+
+```json
+{
+  "mcpServers": {
+    "jueri": {
+      "type": "http",
+      "url": "https://SEU-SERVICO.onrender.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_SHARED_SECRET}"
+      }
+    }
+  }
+}
+```
+
+Preserve a referência `${MCP_SHARED_SECRET}` no arquivo. Após iniciar o Claude Code, use `/mcp` para verificar a conexão e chame `get_status` para validar o token Jueri. Quando o servidor roda na mesma máquina que o Claude Code, a URL também pode ser `http://127.0.0.1:3000/mcp`. [Configuração MCP do Claude Code](https://code.claude.com/docs/en/mcp)
 
 ## Verificação
 
