@@ -6,36 +6,31 @@ clientes e pedidos.
 
 ## O que este servidor faz
 
-Ele expoe 8 ferramentas MCP que chamam a API oficial do Jueri
-(`https://jueri.com.br/sis/docs/`):
+O servidor oferece 94 operações da API de integração Jueri, incluindo
+consultas, alterações, uploads e PDFs de pedidos. O catálogo inclui rotas
+de integração conforme a visibilidade definida na API. O Jueri valida as permissões do
+token e do usuário em cada chamada.
 
-| Ferramenta | Endpoint Jueri |
-|---|---|
-| `listar_pecas` | `GET /produto` |
-| `buscar_peca` | `GET /produto/{id}` |
-| `listar_categorias_pecas` | `GET /produto/categoria` |
-| `listar_consultoras` | `GET /revendedor` |
-| `buscar_consultora` | `GET /revendedor/{id}` |
-| `listar_niveis_consultora` | `GET /revendedor/nivel` |
-| `listar_clientes` | `GET /cliente` |
-| `buscar_cliente` | `GET /cliente/{id}` |
-| `listar_pedidos` | `GET /pedido` |
-| `buscar_pedido` | `GET /pedido/{id}` |
+- [Catálogo de métodos e rotas](endpoints.json)
+- [Documentação da API Jueri](https://jueri.com.br/sis/docs/)
 
-O token do Jueri fica guardado apenas no servidor (variavel de ambiente),
-nunca e enviado de volta para o Claude nem aparece na conversa.
+As dez ferramentas de consulta originais mantêm seus nomes. As demais
+usam o método HTTP e a rota, como `get_financeiro_contas_receber` e
+`post_pedido`. Passe filtros em `query` e o corpo JSON em `dados`, de
+acordo com o contrato do endpoint. Operações de escrita exigem
+`confirmar: true` após a confirmação do usuário. Para uploads, passe
+`imagem: {nome, base64}` ou uma lista desses objetos em `fotos_adicionais`.
 
-Esta primeira versao e somente leitura (GET). Se depois voce quiser criar
-pedidos ou alterar produtos direto pelo Claude, da para adicionar essas
-ferramentas depois — foi deixado de fora agora por seguranca (evita que uma
-pergunta ambigua vire uma alteracao real no seu estoque).
+Use `get_nota_fiscal_id_links` para obter os links assinados de download
+da nota fiscal. As rotas exclusivas dos aplicativos Jueri, cadastro e
+recebimento de callbacks usam autenticação própria.
 
 ## 1. Gerar um token novo no Jueri
 
-Importante: um token ja foi colado nesta conversa em texto puro em algum
-momento. Antes de colocar qualquer token em producao, gere um **novo** token
-em Jueri > Configuracoes > API > Gerar token, e use apenas esse novo valor
-aqui.
+Gere um token em **Jueri → Configurações → API** e configure-o apenas
+no ambiente do servidor. Defina `MCP_SHARED_SECRET` com um segredo
+diferente do token da API. O conector deve enviar esse segredo no cabeçalho
+`Authorization: Bearer <segredo>`.
 
 ## 2. Hospedar o servidor
 
@@ -50,7 +45,7 @@ com uma URL publica. Três caminhos, do mais simples ao mais tecnico:
    - Build command: `npm install`
    - Start command: `npm start`
 4. Em "Environment", adicione as variaveis: `JUERI_TOKEN`,
-   `JUERI_CLIENTE_SISTEMA` (11224), e opcionalmente `MCP_SHARED_SECRET`.
+   `JUERI_CLIENTE_SISTEMA` (padrão `1`) e `MCP_SHARED_SECRET`.
 5. Depois do deploy, o Render te da uma URL tipo
    `https://jueri-mcp-server.onrender.com`. A URL do conector sera essa +
    `/mcp`.
@@ -67,11 +62,10 @@ Isso so funciona se sua assinatura Hostinger for especificamente do tipo
 processos Node.js persistentes). Se for VPS:
 
 1. Acesse o VPS via SSH.
-2. Instale Node 18+ (`curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt install -y nodejs`).
+2. Instale Node 20+ (`curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt install -y nodejs`).
 3. Copie esta pasta para o servidor (`scp` ou `git clone`).
 4. `npm install`
-5. Configure as variaveis de ambiente (crie um `.env` a partir do
-   `.env.example`, ou exporte no shell).
+5. Exporte as variáveis de ambiente ou carregue o `.env` no shell antes de iniciar.
 6. Rode com um gerenciador de processos para manter no ar, por exemplo:
    `npm install -g pm2 && pm2 start server.js --name jueri-mcp`
 7. Configure um dominio/subdominio apontando para o VPS e, idealmente, um
@@ -91,8 +85,7 @@ a experiencia deles a do Render.
    connector.
 2. Cole a URL do servidor + `/mcp` (ex:
    `https://jueri-mcp-server.onrender.com/mcp`).
-3. Se voce configurou `MCP_SHARED_SECRET`, informe esse valor onde o Claude
-   pedir autenticacao/token do conector.
+3. Informe o `MCP_SHARED_SECRET` como token Bearer do conector.
 4. Salve. A partir dai, basta perguntar coisas como "quantas pecas de ouro eu
    tenho em estoque?" ou "quais consultoras estao ativas?" que o Claude vai
    chamar essas ferramentas automaticamente.
@@ -103,18 +96,13 @@ a experiencia deles a do Render.
 cd jueri-mcp
 npm install
 cp .env.example .env
-# edite o .env com o token novo
+# preencha JUERI_TOKEN e MCP_SHARED_SECRET no .env
+set -a
+. ./.env
+set +a
 npm start
 ```
 
 O servidor sobe em `http://localhost:3000/mcp`. Voce pode testar com
 qualquer cliente MCP compativel com Streamable HTTP, ou simplesmente
 verificar que `http://localhost:3000/` responde `{"status":"ok"}`.
-
-## Proximos passos possiveis
-
-- Adicionar ferramentas de escrita (`criar_pedido`, `alterar_produto`, etc.)
-  quando/se voce quiser que o Claude tambem registre vendas, nao so consulte.
-- Adicionar um endpoint de webhook separado (`/webhook/jueri`) para receber
-  eventos em tempo real do Jueri (ex: pedido criado), caso queira alertas
-  automaticos alem das consultas sob demanda.

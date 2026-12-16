@@ -1,13 +1,7 @@
-// Servidor MCP customizado - integra o Claude ao sistema de gestao Jueri
-// (semijoias / consignacao). Expoe ferramentas para consultar pecas
-// (produtos), consultoras (revendedores), clientes e pedidos.
-//
-// Documentacao oficial usada como base: https://jueri.com.br/sis/docs/
-// Base URL da API: https://jueri.com.br/sis/api/v1/{cliente_sistema}/...
-
 const express = require("express");
 const axios = require("axios");
 const { z } = require("zod");
+const { digits, registerIntegrationTools } = require("./integration-tools");
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const {
   StreamableHTTPServerTransport,
@@ -17,11 +11,15 @@ const {
 // Configuracao (via variaveis de ambiente - NUNCA hardcode o token aqui)
 // ---------------------------------------------------------------------------
 const JUERI_BASE_URL = process.env.JUERI_BASE_URL || "https://jueri.com.br/sis";
-const JUERI_CLIENTE_SISTEMA = process.env.JUERI_CLIENTE_SISTEMA || "11224";
+const JUERI_CLIENTE_SISTEMA = process.env.JUERI_CLIENTE_SISTEMA || "1";
 const JUERI_TOKEN = process.env.JUERI_TOKEN; // Bearer token, gerado em Configuracoes > API
 const PORT = process.env.PORT || 3000;
-// Chave simples opcional para proteger o proprio servidor MCP (ver README).
+// Segredo do conector MCP, independente do token da API Jueri.
 const MCP_SHARED_SECRET = process.env.MCP_SHARED_SECRET;
+
+if (!/^\d+$/.test(JUERI_CLIENTE_SISTEMA)) {
+  throw new Error("JUERI_CLIENTE_SISTEMA deve ser um ID numérico.");
+}
 
 if (!JUERI_TOKEN) {
   console.error(
@@ -38,6 +36,8 @@ const jueriApi = axios.create({
     Accept: "application/json",
   },
   timeout: 45000,
+  maxRedirects: 0,
+  maxContentLength: 10 * 1024 * 1024,
 });
 
 // Remove chaves com valor undefined antes de mandar como query params.
@@ -55,20 +55,22 @@ function formatError(err) {
     "code=" + err.code,
     "message=" + err.message,
     err.response
-      ? "status=" + err.response.status + " data=" + JSON.stringify(err.response.data)
+      ? "status=" + err.response.status
       : "(sem resposta HTTP)"
   );
   if (err.response) {
-    return `Jueri API respondeu ${err.response.status}: ${JSON.stringify(
-      err.response.data
-    )}`;
+    const raw = err.response.data;
+    if (Buffer.isBuffer(raw)) {
+      return `Jueri API respondeu ${err.response.status}: ${raw.toString("utf8", 0, 4096)}`;
+    }
+    return `Jueri API respondeu ${err.response.status}: ${JSON.stringify(raw)}`;
   }
   return `Erro ao chamar a API do Jueri: ${err.message}`;
 }
 
 function textResult(data) {
   return {
-    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(data ?? null, null, 2) }],
   };
 }
 
@@ -97,6 +99,7 @@ function buildServer() {
         "Lista as pecas/produtos cadastrados no Jueri. Suporta busca por " +
         "codigo de barras, descricao ou referencia, e filtros por status, " +
         "categoria, subcategoria e datas de criacao/alteracao.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
         search: z
           .string()
@@ -135,6 +138,7 @@ function buildServer() {
       description:
         "Lista as categorias de pecas/produtos cadastradas no Jueri (ex: Anel, Brinco, Colar), " +
         "retornando id e nome de cada uma. Use para traduzir o fk_categoria_id de uma peca em um nome legivel.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {},
     },
     async () => {
@@ -152,8 +156,9 @@ function buildServer() {
     {
       title: "Buscar peca (produto) por ID",
       description: "Retorna os detalhes completos de uma peca/produto especifico pelo ID.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
-        id: z.union([z.string(), z.number()]).describe("ID do produto no Jueri"),
+        id: digits.describe("ID do produto no Jueri"),
       },
     },
     async ({ id }) => {
@@ -174,6 +179,7 @@ function buildServer() {
       description:
         "Lista as consultoras/revendedoras cadastradas no Jueri, com filtro " +
         "por status e por datas de alteracao.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
         status: z
           .string()
@@ -204,8 +210,9 @@ function buildServer() {
       description:
         "Retorna os detalhes completos de uma consultora/revendedora especifica " +
         "(dados pessoais, endereco, contatos, nivel, status).",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
-        id: z.union([z.string(), z.number()]).describe("ID do revendedor no Jueri"),
+        id: digits.describe("ID do revendedor no Jueri"),
       },
     },
     async ({ id }) => {
@@ -225,6 +232,7 @@ function buildServer() {
       description:
         "Lista os niveis configurados para consultoras/revendedoras (ex: Ouro, " +
         "Prata), com meta mensal, comissao e regras de pontuacao.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {},
     },
     async () => {
@@ -246,6 +254,7 @@ function buildServer() {
         "Lista os clientes cadastrados no Jueri. Busca por nome, nome fantasia, " +
         "razao social, CPF ou CNPJ; filtra por status, tipo (fisico/juridico) e " +
         "datas de alteracao.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
         search: z.string().optional(),
         status: z.string().optional().describe("Ex: '1 - Ativo' ou '2 - Inativo'"),
@@ -273,8 +282,9 @@ function buildServer() {
     {
       title: "Buscar cliente por ID",
       description: "Retorna os detalhes completos de um cliente especifico pelo ID.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
-        id: z.union([z.string(), z.number()]).describe("ID do cliente no Jueri"),
+        id: digits.describe("ID do cliente no Jueri"),
       },
     },
     async ({ id }) => {
@@ -296,6 +306,7 @@ function buildServer() {
         "Lista os pedidos cadastrados no Jueri. Busca por numero do pedido, " +
         "nome, nome fantasia ou razao social; filtra por codigo, status e " +
         "datas de criacao/alteracao.",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
         search: z.string().optional(),
         codigo: z.union([z.string(), z.number()]).optional(),
@@ -330,8 +341,9 @@ function buildServer() {
       description:
         "Retorna os detalhes completos de um pedido especifico (itens, valores, " +
         "comissao, status, datas).",
+      annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: {
-        id: z.union([z.string(), z.number()]).describe("ID do pedido no Jueri"),
+        id: digits.describe("ID do pedido no Jueri"),
       },
     },
     async ({ id }) => {
@@ -344,6 +356,7 @@ function buildServer() {
     }
   );
 
+  registerIntegrationTools(server, jueriApi, textResult, errorResult);
   return server;
 }
 
@@ -351,21 +364,26 @@ function buildServer() {
 // Transporte HTTP (Streamable HTTP) - permite registrar como custom connector
 // ---------------------------------------------------------------------------
 const app = express();
-app.use(express.json());
 
 app.get("/", (_req, res) => {
   res.json({ status: "ok", service: "jueri-mcp-server" });
 });
 
-app.post("/mcp", async (req, res) => {
-  if (MCP_SHARED_SECRET) {
-    const auth = req.headers["authorization"];
-    if (auth !== `Bearer ${MCP_SHARED_SECRET}`) {
-      res.status(401).json({ error: "unauthorized" });
-      return;
-    }
+function requireMcpSecret(req, res, next) {
+  if (!MCP_SHARED_SECRET) {
+    res.status(503).json({ error: "mcp_shared_secret_required" });
+    return;
+  }
+  if (req.headers.authorization !== `Bearer ${MCP_SHARED_SECRET}`) {
+    res.status(401).json({ error: "unauthorized" });
+    return;
   }
 
+  next();
+}
+
+// Five base64-encoded 5 MB images fit within this limit.
+app.post("/mcp", requireMcpSecret, express.json({ limit: "35mb" }), async (req, res) => {
   try {
     const server = buildServer();
     const transport = new StreamableHTTPServerTransport({
@@ -385,6 +403,10 @@ app.post("/mcp", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`[jueri-mcp] servidor rodando na porta ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`[jueri-mcp] servidor rodando na porta ${PORT}`);
+  });
+}
+
+module.exports = app;
