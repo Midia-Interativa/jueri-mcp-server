@@ -6,6 +6,8 @@ const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { StreamableHTTPClientTransport } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
 const { endpoints, toolName } = require("./integration-tools");
 const { version } = require("./package.json");
+const { readConfig } = require("./config");
+const { createApp } = require("./server");
 
 async function listen(server, t) {
   server.listen(0, "127.0.0.1");
@@ -32,19 +34,31 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
     if (req.url.endsWith("/pdf/promissoria")) {
       res.writeHead(200, { "Content-Type": "application/pdf" });
       res.end("fake-pdf");
+    } else if (req.url.endsWith("/produto/999")) {
+      res.writeHead(422, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ message: "sensitive upstream data", token: "mock-jueri-token" }));
     } else {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ id: 42 }));
     }
   });
 
-  process.env.JUERI_BASE_URL = await listen(fakeJueri, t);
-  process.env.JUERI_TOKEN = "mock-jueri-token";
-  process.env.MCP_SHARED_SECRET = "mock-mcp-secret";
-  delete process.env.JUERI_CLIENTE_SISTEMA;
-  const url = new URL("/mcp", await listen(http.createServer(require("./server")), t));
+  const config = readConfig({
+    JUERI_BASE_URL: await listen(fakeJueri, t),
+    JUERI_TOKEN: "mock-jueri-token",
+    MCP_SHARED_SECRET: "mock-mcp-secret",
+  });
+  const logs = [];
+  const { app, drain } = createApp(config, (event, fields) => logs.push({ event, ...fields }));
+  const base = await listen(http.createServer(app), t);
+  const url = new URL("/mcp", base);
+  const headers = { Authorization: "Bearer mock-mcp-secret", "Content-Type": "application/json" };
   const rejected = await fetch(url, { method: "POST" });
   assert.equal(rejected.status, 401);
+  assert.equal((await fetch(url, { method: "POST", headers: { ...headers, Origin: "https://other.example" } })).status, 403);
+  assert.equal((await fetch(url, { method: "POST", headers, body: "{broken" })).status, 400);
+  assert.equal((await fetch(url, { method: "GET", headers })).status, 405);
+  assert.equal((await fetch(`${base}/readyz`)).status, 200);
 
   const client = new Client({ name: "mock-client", version });
   t.after(() => client.close());
@@ -91,13 +105,62 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   assert.deepEqual(JSON.parse(requests[1].body), { id: 42 });
   assert.match(requests[3].contentType, /^multipart\/form-data; boundary=/);
   assert.match(requests[3].body, /name="fotos_adicionais\[\]"; filename="sample.png"/);
+
+  const failure = await call("buscar_peca", { id: 999 });
+  assert.equal(failure.isError, true);
+  assert.match(failure.content[0].text, /rejeitou os dados/);
+  assert.doesNotMatch(failure.content[0].text, /sensitive upstream data|mock-jueri-token/);
+  assert.doesNotMatch(JSON.stringify(logs), /mock-mcp-secret|mock-jueri-token|sensitive upstream data/);
+  drain();
+  assert.equal((await fetch(`${base}/readyz`)).status, 503);
+  assert.equal((await fetch(url, { method: "POST", headers })).status, 503);
 });
 
-test("MCP rejects requests when the shared secret is missing", async t => {
-  delete process.env.MCP_SHARED_SECRET;
-  const path = require.resolve("./server");
-  delete require.cache[path];
-  const url = await listen(http.createServer(require(path)), t);
-  const response = await fetch(`${url}/mcp`, { method: "POST" });
-  assert.equal(response.status, 503);
+test("startup validates credentials, tenant, upstream URL and allowed origins", () => {
+  const env = { JUERI_TOKEN: "token", MCP_SHARED_SECRET: "secret" };
+  assert.throws(() => readConfig({}), /JUERI_TOKEN e MCP_SHARED_SECRET/);
+  assert.throws(() => readConfig({ ...env, MCP_SHARED_SECRET: "token" }), /diferente/);
+  assert.throws(() => readConfig({ ...env, JUERI_CLIENTE_SISTEMA: "0" }), /JUERI_CLIENTE_SISTEMA/);
+  assert.throws(() => readConfig({ ...env, JUERI_BASE_URL: "http://jueri.example" }), /HTTPS/);
+  assert.throws(() => readConfig({ ...env, MCP_ALLOWED_ORIGINS: "https://mcp.example/path" }), /sem caminhos/);
+  const config = readConfig({
+    ...env, JUERI_BASE_URL: "https://api.example/sis///", JUERI_CLIENTE_SISTEMA: "42",
+    MCP_ALLOWED_ORIGINS: "https://mcp.example, http://localhost:3000",
+  });
+  assert.equal(config.apiBaseUrl, "https://api.example/sis/api/v1/42");
+  assert.deepEqual([...config.allowedOrigins], ["https://mcp.example", "http://localhost:3000"]);
+});
+
+test("bounds concurrent work and cancels an upstream call at its deadline", async t => {
+  let requestStarted;
+  const started = new Promise(resolve => { requestStarted = resolve; });
+  const upstream = http.createServer(() => requestStarted());
+  const config = readConfig({
+    JUERI_BASE_URL: await listen(upstream, t),
+    JUERI_TOKEN: "mock-jueri-token",
+    MCP_SHARED_SECRET: "mock-mcp-secret",
+    MCP_ALLOWED_ORIGINS: "https://connector.example",
+    JUERI_TIMEOUT_MS: "1000",
+    MCP_MAX_ACTIVE_REQUESTS: "1",
+  });
+  const { app } = createApp(config, () => {});
+  const url = new URL("/mcp", await listen(http.createServer(app), t));
+  const headers = { Authorization: "Bearer mock-mcp-secret", Origin: "https://connector.example" };
+  const client = new Client({ name: "mock-client", version });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
+
+  const pending = client.callTool({ name: "get_status", arguments: {} });
+  await started;
+  const overloaded = await fetch(url, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(overloaded.status, 503);
+  assert.equal(overloaded.headers.get("retry-after"), "1");
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /tempo limite/);
+  assert.equal((await client.listTools()).tools.length, endpoints.length);
 });

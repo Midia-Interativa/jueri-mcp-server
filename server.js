@@ -1,412 +1,129 @@
+const { randomUUID, createHash, timingSafeEqual } = require("node:crypto");
+const { createServer } = require("node:http");
 const express = require("express");
-const axios = require("axios");
-const { z } = require("zod");
-const { digits, registerIntegrationTools } = require("./integration-tools");
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
-const {
-  StreamableHTTPServerTransport,
-} = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
+const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
+const { readConfig } = require("./config");
+const { createJueriClient } = require("./jueri-client");
+const { registerIntegrationTools } = require("./integration-tools");
+const { name, version } = require("./package.json");
 
-// ---------------------------------------------------------------------------
-// Configuracao (via variaveis de ambiente - NUNCA hardcode o token aqui)
-// ---------------------------------------------------------------------------
-const JUERI_BASE_URL = process.env.JUERI_BASE_URL || "https://jueri.com.br/sis";
-const JUERI_CLIENTE_SISTEMA = process.env.JUERI_CLIENTE_SISTEMA || "1";
-const JUERI_TOKEN = process.env.JUERI_TOKEN; // Bearer token, gerado em Configuracoes > API
-const PORT = process.env.PORT || 3000;
-// Segredo do conector MCP, independente do token da API Jueri.
-const MCP_SHARED_SECRET = process.env.MCP_SHARED_SECRET;
-
-if (!/^\d+$/.test(JUERI_CLIENTE_SISTEMA)) {
-  throw new Error("JUERI_CLIENTE_SISTEMA deve ser um ID numérico.");
+function log(event, fields = {}) {
+  process.stderr.write(JSON.stringify({ timestamp: new Date().toISOString(), event, ...fields }) + "\n");
 }
 
-if (!JUERI_TOKEN) {
-  console.error(
-    "[jueri-mcp] AVISO: variavel de ambiente JUERI_TOKEN nao definida. " +
-      "As chamadas a API do Jueri vao falhar com 401 ate que ela seja configurada."
-  );
+function digest(value) {
+  return createHash("sha256").update(value).digest();
 }
 
-const jueriApi = axios.create({
-  baseURL: `${JUERI_BASE_URL}/api/v1/${JUERI_CLIENTE_SISTEMA}`,
-  headers: {
-    Authorization: `Bearer ${JUERI_TOKEN}`,
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  },
-  timeout: 45000,
-  maxRedirects: 0,
-  maxContentLength: 10 * 1024 * 1024,
-});
-
-// Remove chaves com valor undefined antes de mandar como query params.
-function cleanParams(obj) {
-  const out = {};
-  for (const [k, v] of Object.entries(obj || {})) {
-    if (v !== undefined && v !== null && v !== "") out[k] = v;
-  }
-  return out;
+function rpcError(res, status, message) {
+  return res.status(status).json({ jsonrpc: "2.0", id: null, error: { code: -32000, message } });
 }
 
-function formatError(err) {
-  console.error(
-    "[jueri-mcp] erro na chamada a API do Jueri:",
-    "code=" + err.code,
-    "message=" + err.message,
-    err.response
-      ? "status=" + err.response.status
-      : "(sem resposta HTTP)"
-  );
-  if (err.response) {
-    const raw = err.response.data;
-    if (Buffer.isBuffer(raw)) {
-      return `Jueri API respondeu ${err.response.status}: ${raw.toString("utf8", 0, 4096)}`;
+function createApp(config, logger = log) {
+  const app = express();
+  const api = createJueriClient(config);
+  const expectedAuth = digest(`Bearer ${config.sharedSecret}`);
+  let ready = true;
+  let activeRequests = 0;
+  app.disable("x-powered-by");
+
+  app.get(["/", "/healthz"], (_req, res) => res.json({ status: "ok", service: name }));
+  app.get("/readyz", (_req, res) => res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "draining" }));
+
+  app.use("/mcp", (req, res, next) => {
+    const requestId = randomUUID();
+    const startedAt = Date.now();
+    res.locals.requestId = requestId;
+    res.set({ "Cache-Control": "no-store", "X-Request-Id": requestId });
+    res.once("finish", () => {
+      logger("mcp_request", { requestId, method: req.method, status: res.statusCode, durationMs: Date.now() - startedAt });
+    });
+
+    const origin = req.get("origin");
+    if (origin !== undefined && !config.allowedOrigins.has(origin)) return rpcError(res, 403, "Origin not allowed");
+    if (!timingSafeEqual(digest(req.get("authorization") ?? ""), expectedAuth)) {
+      res.set("WWW-Authenticate", "Bearer");
+      return rpcError(res, 401, "Unauthorized");
     }
-    return `Jueri API respondeu ${err.response.status}: ${JSON.stringify(raw)}`;
-  }
-  return `Erro ao chamar a API do Jueri: ${err.message}`;
-}
-
-function textResult(data) {
-  return {
-    content: [{ type: "text", text: JSON.stringify(data ?? null, null, 2) }],
-  };
-}
-
-function errorResult(err) {
-  return {
-    content: [{ type: "text", text: formatError(err) }],
-    isError: true,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Servidor MCP e definicao das ferramentas
-// ---------------------------------------------------------------------------
-function buildServer() {
-  const server = new McpServer({
-    name: "jueri-mcp-server",
-    version: "1.0.0",
+    if (!ready || activeRequests >= config.maxActiveRequests) {
+      res.set("Retry-After", "1");
+      return rpcError(res, 503, "Service unavailable");
+    }
+    next();
   });
 
-  // --- PRODUTO (pecas) -----------------------------------------------------
-  server.registerTool(
-    "listar_pecas",
-    {
-      title: "Listar pecas (produtos)",
-      description:
-        "Lista as pecas/produtos cadastrados no Jueri. Suporta busca por " +
-        "codigo de barras, descricao ou referencia, e filtros por status, " +
-        "categoria, subcategoria e datas de criacao/alteracao.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        search: z
-          .string()
-          .optional()
-          .describe("Busca por codigo de barras, descricao ou referencia"),
-        status: z
-          .string()
-          .optional()
-          .describe("Ex: '1 - Ativo' ou '2 - Inativo'"),
-        categoria_id: z.union([z.string(), z.number()]).optional(),
-        subcategoria_id: z.union([z.string(), z.number()]).optional(),
-        data_criacao_inicial: z.string().optional().describe("YYYY-MM-DD"),
-        data_criacao_final: z.string().optional().describe("YYYY-MM-DD"),
-        data_alteracao_inicial: z.string().optional().describe("YYYY-MM-DD"),
-        data_alteracao_final: z.string().optional().describe("YYYY-MM-DD"),
-        page: z.union([z.string(), z.number()]).optional(),
-        per_page: z.union([z.string(), z.number()]).optional(),
-      },
-    },
-    async (params) => {
-      try {
-        const { data } = await jueriApi.get("/produto", {
-          params: cleanParams(params),
-        });
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
+  app.post("/mcp", (req, res, next) => {
+    if (!req.is("application/json")) return rpcError(res, 415, "Content-Type must be application/json");
 
-  server.registerTool(
-    "listar_categorias_pecas",
-    {
-      title: "Listar categorias de pecas (produtos)",
-      description:
-        "Lista as categorias de pecas/produtos cadastradas no Jueri (ex: Anel, Brinco, Colar), " +
-        "retornando id e nome de cada uma. Use para traduzir o fk_categoria_id de uma peca em um nome legivel.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {},
-    },
-    async () => {
-      try {
-        const { data } = await jueriApi.get("/produto/categoria");
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
+    activeRequests++;
+    res.once("close", () => { activeRequests--; });
+    next();
+  }, express.json({ limit: "35mb", inflate: false }), async (req, res) => {
+    const controller = new AbortController();
+    const server = new McpServer({ name, version });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
-  server.registerTool(
-    "buscar_peca",
-    {
-      title: "Buscar peca (produto) por ID",
-      description: "Retorna os detalhes completos de uma peca/produto especifico pelo ID.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        id: digits.describe("ID do produto no Jueri"),
-      },
-    },
-    async ({ id }) => {
-      try {
-        const { data } = await jueriApi.get(`/produto/${id}`);
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  // --- REVENDEDOR (consultoras) --------------------------------------------
-  server.registerTool(
-    "listar_consultoras",
-    {
-      title: "Listar consultoras (revendedores)",
-      description:
-        "Lista as consultoras/revendedoras cadastradas no Jueri, com filtro " +
-        "por status e por datas de alteracao.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        status: z
-          .string()
-          .optional()
-          .describe("Ex: '1 - Ativo' ou '2 - Inativo'"),
-        data_alteracao_inicial: z.string().optional().describe("YYYY-MM-DD"),
-        data_alteracao_final: z.string().optional().describe("YYYY-MM-DD"),
-        page: z.union([z.string(), z.number()]).optional(),
-        per_page: z.union([z.string(), z.number()]).optional(),
-      },
-    },
-    async (params) => {
-      try {
-        const { data } = await jueriApi.get("/revendedor", {
-          params: cleanParams(params),
-        });
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "buscar_consultora",
-    {
-      title: "Buscar consultora (revendedor) por ID",
-      description:
-        "Retorna os detalhes completos de uma consultora/revendedora especifica " +
-        "(dados pessoais, endereco, contatos, nivel, status).",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        id: digits.describe("ID do revendedor no Jueri"),
-      },
-    },
-    async ({ id }) => {
-      try {
-        const { data } = await jueriApi.get(`/revendedor/${id}`);
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "listar_niveis_consultora",
-    {
-      title: "Listar niveis de revendedor",
-      description:
-        "Lista os niveis configurados para consultoras/revendedoras (ex: Ouro, " +
-        "Prata), com meta mensal, comissao e regras de pontuacao.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {},
-    },
-    async () => {
-      try {
-        const { data } = await jueriApi.get("/revendedor/nivel");
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  // --- CLIENTE --------------------------------------------------------------
-  server.registerTool(
-    "listar_clientes",
-    {
-      title: "Listar clientes",
-      description:
-        "Lista os clientes cadastrados no Jueri. Busca por nome, nome fantasia, " +
-        "razao social, CPF ou CNPJ; filtra por status, tipo (fisico/juridico) e " +
-        "datas de alteracao.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        search: z.string().optional(),
-        status: z.string().optional().describe("Ex: '1 - Ativo' ou '2 - Inativo'"),
-        type: z.enum(["fisico", "juridico"]).optional(),
-        data_alteracao_inicial: z.string().optional().describe("YYYY-MM-DD"),
-        data_alteracao_final: z.string().optional().describe("YYYY-MM-DD"),
-        page: z.union([z.string(), z.number()]).optional(),
-        per_page: z.union([z.string(), z.number()]).optional(),
-      },
-    },
-    async (params) => {
-      try {
-        const { data } = await jueriApi.get("/cliente", {
-          params: cleanParams(params),
-        });
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "buscar_cliente",
-    {
-      title: "Buscar cliente por ID",
-      description: "Retorna os detalhes completos de um cliente especifico pelo ID.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        id: digits.describe("ID do cliente no Jueri"),
-      },
-    },
-    async ({ id }) => {
-      try {
-        const { data } = await jueriApi.get(`/cliente/${id}`);
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  // --- PEDIDO -----------------------------------------------------------
-  server.registerTool(
-    "listar_pedidos",
-    {
-      title: "Listar pedidos",
-      description:
-        "Lista os pedidos cadastrados no Jueri. Busca por numero do pedido, " +
-        "nome, nome fantasia ou razao social; filtra por codigo, status e " +
-        "datas de criacao/alteracao.",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        search: z.string().optional(),
-        codigo: z.union([z.string(), z.number()]).optional(),
-        status: z
-          .string()
-          .optional()
-          .describe("Ex: '1 - Aberto', '2 - Baixado', '3 - Cancelado', '4 - Perdido'"),
-        data_criacao_inicial: z.string().optional().describe("YYYY-MM-DD"),
-        data_criacao_final: z.string().optional().describe("YYYY-MM-DD"),
-        data_alteracao_inicial: z.string().optional().describe("YYYY-MM-DD"),
-        data_alteracao_final: z.string().optional().describe("YYYY-MM-DD"),
-        page: z.union([z.string(), z.number()]).optional(),
-        per_page: z.union([z.string(), z.number()]).optional(),
-      },
-    },
-    async (params) => {
-      try {
-        const { data } = await jueriApi.get("/pedido", {
-          params: cleanParams(params),
-        });
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.registerTool(
-    "buscar_pedido",
-    {
-      title: "Buscar pedido por ID",
-      description:
-        "Retorna os detalhes completos de um pedido especifico (itens, valores, " +
-        "comissao, status, datas).",
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: {
-        id: digits.describe("ID do pedido no Jueri"),
-      },
-    },
-    async ({ id }) => {
-      try {
-        const { data } = await jueriApi.get(`/pedido/${id}`);
-        return textResult(data);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  registerIntegrationTools(server, jueriApi, textResult, errorResult);
-  return server;
-}
-
-// ---------------------------------------------------------------------------
-// Transporte HTTP (Streamable HTTP) - permite registrar como custom connector
-// ---------------------------------------------------------------------------
-const app = express();
-
-app.get("/", (_req, res) => {
-  res.json({ status: "ok", service: "jueri-mcp-server" });
-});
-
-function requireMcpSecret(req, res, next) {
-  if (!MCP_SHARED_SECRET) {
-    res.status(503).json({ error: "mcp_shared_secret_required" });
-    return;
-  }
-  if (req.headers.authorization !== `Bearer ${MCP_SHARED_SECRET}`) {
-    res.status(401).json({ error: "unauthorized" });
-    return;
-  }
-
-  next();
-}
-
-// Five base64-encoded 5 MB images fit within this limit.
-app.post("/mcp", requireMcpSecret, express.json({ limit: "35mb" }), async (req, res) => {
-  try {
-    const server = buildServer();
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined, // modo stateless: cada requisicao e independente
+    res.once("close", () => {
+      controller.abort();
+      server.close().catch(() => logger("mcp_close_failed", { requestId: res.locals.requestId }));
     });
-    res.on("close", () => {
-      transport.close();
-      server.close();
-    });
+
+    const requestLog = (event, fields) => logger(event, { requestId: res.locals.requestId, ...fields });
+    registerIntegrationTools(server, api, controller.signal, requestLog);
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
-  } catch (err) {
-    console.error("[jueri-mcp] erro ao processar requisicao MCP:", err);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "internal_error" });
-    }
-  }
-});
-
-if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`[jueri-mcp] servidor rodando na porta ${PORT}`);
   });
+
+  app.all("/mcp", (_req, res) => {
+    res.set("Allow", "POST");
+    return rpcError(res, 405, "Method not allowed");
+  });
+
+  app.use((error, _req, res, next) => {
+    if (res.headersSent) return next(error);
+    if (error.type === "entity.too.large") return rpcError(res, 413, "Request too large");
+    if (error.type === "entity.parse.failed") return rpcError(res, 400, "Invalid JSON");
+    if (error.status === 415) return rpcError(res, 415, "Unsupported body encoding");
+    logger("mcp_internal_error", { requestId: res.locals.requestId });
+    return rpcError(res, 500, "Internal server error");
+  });
+
+  return { app, drain: () => { ready = false; } };
 }
 
-module.exports = app;
+function start(config) {
+  const { app, drain } = createApp(config);
+  const http = createServer({ headersTimeout: 10000, requestTimeout: 60000, keepAliveTimeout: 5000 }, app);
+  http.on("error", error => {
+    log("http_server_error", { code: error.code });
+    process.exitCode = 1;
+  });
+  http.listen(config.port, config.host, () => log("listening", { host: config.host, port: config.port }));
+
+  let stopping = false;
+  function stop(signal) {
+    if (stopping) return;
+    stopping = true;
+    drain();
+    log("shutting_down", { signal });
+
+    const timeout = setTimeout(() => http.closeAllConnections(), 30000);
+    timeout.unref();
+    http.close(() => clearTimeout(timeout));
+  }
+
+  process.once("SIGTERM", () => stop("SIGTERM"));
+  process.once("SIGINT", () => stop("SIGINT"));
+}
+
+if (require.main === module) {
+  try {
+    start(readConfig());
+  } catch (error) {
+    log("startup_failed", { reason: error.message });
+    process.exitCode = 1;
+  }
+}
+
+module.exports = { createApp };

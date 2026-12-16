@@ -1,19 +1,16 @@
 const { z } = require("zod");
 const endpoints = require("./endpoints.json");
+const legacyTools = require("./legacy-tools");
+const { publicError, ToolInputError } = require("./jueri-client");
 
 const digits = z.union([z.number().int().nonnegative().safe(), z.string().regex(/^\d+$/)]);
 const fileInput = z.object({
   nome: z.string().regex(/^[\w.-]+$/).max(255),
   base64: z.string().max(Math.ceil((5 * 1024 * 1024) / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
 });
-const jsonObject = z.record(z.unknown());
+const jsonObject = z.record(z.string(), z.unknown());
 
-const existingTools = new Set([
-  "/produto", "/produto/{id}", "/produto/categoria",
-  "/revendedor", "/revendedor/{id}", "/revendedor/nivel",
-  "/cliente", "/cliente/{id}",
-  "/pedido", "/pedido/{id}",
-]);
+const aliases = legacyTools(digits);
 
 function toolName(method, path) {
   return `${method.toLowerCase()}${path.replace(/[^a-z0-9]+/g, "_").replace(/_$/, "")}`;
@@ -24,18 +21,18 @@ function uploadData(field, files) {
   for (const { nome, base64 } of files) {
     const bytes = Buffer.from(base64, "base64");
     if (bytes.toString("base64") !== base64 || bytes.length > 5 * 1024 * 1024) {
-      throw new Error("Envie arquivos válidos em base64 com até 5 MB cada.");
+      throw new ToolInputError("Envie arquivos válidos em base64 com até 5 MB cada.");
     }
     form.append(field === "imagem" ? field : `${field}[]`, new Blob([bytes]), nome);
   }
   return form;
 }
 
-function registerIntegrationTools(server, api, textResult, errorResult) {
+function registerIntegrationTools(server, api, requestSignal, log) {
   for (const endpoint of endpoints) {
     const { method, path, summary, queryFields, requiredBodyFields, upload, file } = endpoint;
     const readOnly = method === "GET";
-    if (readOnly && existingTools.has(path)) continue;
+    const alias = readOnly ? aliases[path] : undefined;
 
     const inputSchema = {};
     for (const [, name] of path.matchAll(/\{([^}]+)\}/g)) {
@@ -54,35 +51,35 @@ function registerIntegrationTools(server, api, textResult, errorResult) {
         ? `Corpo JSON. Campos obrigatórios documentados: ${requiredBodyFields.join(", ")}.` : "Corpo JSON conforme o contrato do endpoint.");
     }
 
-    server.registerTool(toolName(method, path), {
-      title: summary || `${method} ${path}`,
-      description: [
+    server.registerTool(alias?.name ?? toolName(method, path), {
+      title: alias?.title ?? summary ?? `${method} ${path}`,
+      description: alias?.description ?? [
         `${method} ${path} da API Jueri.`,
         file ? "Retorna o PDF codificado em base64." : "",
       ].filter(Boolean).join(" "),
-      inputSchema,
+      inputSchema: alias?.inputSchema ?? inputSchema,
       annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly },
-    }, async args => {
+    }, async (args, extra) => {
       try {
         const url = path.replace(/\{([^}]+)\}/g, (_, name) => encodeURIComponent(String(args[name])));
-        const data = upload ? uploadData(upload, upload === "imagem" ? [args.imagem] : args.fotos_adicionais) : args.dados;
-        const response = await api.request({
-          method, url, params: args.query, data,
-          ...(upload ? { headers: { "Content-Type": "multipart/form-data" } } : {}),
-          ...(file ? { responseType: "arraybuffer", headers: { Accept: "application/pdf, application/json" } } : {}),
-        });
-        if (file) {
-          return textResult({
-            tipo: response.headers["content-type"] ?? "application/pdf",
-            base64: Buffer.from(response.data).toString("base64"),
-          });
-        }
-        return textResult(response.data === "" ? { status: response.status } : response.data);
+        const files = upload === "imagem" ? [args.imagem] : args.fotos_adicionais;
+        const data = upload ? uploadData(upload, files) : args.dados;
+        const params = alias
+          ? Object.fromEntries(Object.entries(args).filter(([key, value]) => key !== "id" && value != null && value !== ""))
+          : args.query;
+        const signal = AbortSignal.any([requestSignal, extra.signal]);
+        const result = await api.request({ method, url, params, data, file, signal });
+        return { content: [{ type: "text", text: JSON.stringify(result ?? null, null, 2) }] };
       } catch (error) {
-        return errorResult(error);
+        log("jueri_request_failed", {
+          tool: alias?.name ?? toolName(method, path),
+          status: error.response?.status,
+          canceled: error.code === "ERR_CANCELED",
+        });
+        return { content: [{ type: "text", text: publicError(error) }], isError: true };
       }
     });
   }
 }
 
-module.exports = { digits, endpoints, registerIntegrationTools, toolName };
+module.exports = { endpoints, registerIntegrationTools, toolName };

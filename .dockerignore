@@ -1,0 +1,9 @@
+**
+!package.json
+!package-lock.json
+!config.js
+!endpoints.json
+!integration-tools.js
+!jueri-client.js
+!legacy-tools.js
+!server.js
