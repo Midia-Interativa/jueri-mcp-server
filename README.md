@@ -1,10 +1,10 @@
 # Jueri MCP Server
 
-Conecta clientes MCP à API de integração do Jueri por Streamable HTTP em `/mcp`. O [catálogo de rotas](endpoints.json) contém 90 operações. Por padrão, o servidor disponibiliza 43 ferramentas de consulta. O Jueri valida o acesso à empresa, os escopos do token e as permissões do usuário.
+Conecta clientes MCP à API de integração do Jueri por Streamable HTTP em `/mcp`. O SDK TypeScript v2 atende a revisão `2026-07-28` e os clientes Streamable HTTP anteriores pelo mesmo endpoint. O [catálogo de rotas](endpoints.json) contém 90 operações. Por padrão, o servidor disponibiliza 43 ferramentas de consulta. O Jueri valida o acesso à empresa, os escopos do token e as permissões do usuário.
 
-As ferramentas originais, como `listar_pecas` e `buscar_pedido`, mantêm seus nomes e argumentos. As demais usam o método HTTP e a rota, como `get_financeiro_contas_receber` e `post_pedido`. Passe filtros em `query` e o corpo JSON em `dados` conforme a [documentação da API](https://jueri.com.br/sis/docs/). O operador precisa autorizar cada ferramenta de escrita em `MCP_WRITE_TOOLS`. Cada chamada autorizada exige `confirmar: true` após a confirmação do usuário.
+As ferramentas originais, como `listar_pecas` e `buscar_pedido`, mantêm seus nomes e argumentos. As demais usam o método HTTP e a rota, como `get_financeiro_contas_receber` e `post_pedido`. Passe filtros em `query` e o corpo JSON em `dados` conforme a [documentação da API](https://jueri.com.br/sis/docs/). O operador precisa autorizar cada ferramenta de escrita em `MCP_WRITE_TOOLS`. Cada chamada autorizada exige `confirmar: true`. Cabe ao cliente obter a confirmação do usuário antes de enviar esse argumento.
 
-Para uma instalação voltada a estoque, por exemplo, use `MCP_READ_TOOLS=listar_pecas,buscar_peca` e um token Jueri com escopo de consulta de produtos. Gere o segredo do conector com `openssl rand -hex 32` e limite o acesso a clientes confiáveis. [Princípio do menor privilégio no MCP](https://modelcontextprotocol.io/docs/2025-11-25/tutorials/security/security_best_practices)
+Para uma instalação voltada a estoque, por exemplo, use `MCP_READ_TOOLS=listar_pecas,buscar_peca` e um token Jueri com escopo de consulta de produtos. Gere o segredo do conector com `openssl rand -hex 32` e limite o acesso a clientes confiáveis. [Princípio do menor privilégio no MCP](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
 
 Alterações de senha, criação e edição de webhooks e leitura de logs brutos de webhooks ficam no Jueri. O MCP omite a chave de assinatura e a URL de destino nas consultas de webhooks.
 
@@ -24,6 +24,7 @@ Use Node.js 26 em produção. A CI também testa Node.js 22 e 24. Gere o token e
 | `PORT` | `3000` | Porta HTTP |
 | `MCP_READ_TOOLS` | Todas as consultas | Nomes exatos das ferramentas de consulta, separados por vírgula |
 | `MCP_WRITE_TOOLS` | Vazia | Nomes exatos das ferramentas de escrita, separados por vírgula |
+| `MCP_PROTOCOL_MODE` | `dual` | Use `modern` para aceitar somente a revisão `2026-07-28` |
 | `MCP_ALLOWED_ORIGINS` | Vazia | Origens separadas por vírgula para clientes que enviam `Origin` |
 | `JUERI_TIMEOUT_MS` | `45000` | Prazo total de uma chamada à API |
 | `MCP_MAX_ACTIVE_REQUESTS` | `8` | Limite de chamadas MCP simultâneas por processo |
@@ -34,7 +35,9 @@ cp .env.example .env
 node --env-file=.env server.js
 ```
 
-Preencha as credenciais no `.env` antes de iniciar. Configure o cliente para enviar `Authorization: Bearer <MCP_SHARED_SECRET>` e apontar para a URL do servidor com `/mcp`. Clientes sem cabeçalho `Origin` podem conectar normalmente. Quando presente, a origem precisa corresponder a uma entrada da lista configurada. [Especificação do transporte MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+Preencha as credenciais no `.env` antes de iniciar. Configure o cliente para enviar `Authorization: Bearer <MCP_SHARED_SECRET>` e apontar para a URL do servidor com `/mcp`. Clientes sem cabeçalho `Origin` podem conectar normalmente. Quando presente, a origem precisa corresponder a uma entrada da lista configurada. [Especificação do transporte MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+
+Cada instância atende uma empresa usando um token de integração Jueri. Use a instância com um conector confiável ou com clientes que possam compartilhar exatamente o mesmo nível de acesso. O segredo do conector é validado a cada chamada e o servidor usa a credencial Jueri separada nas chamadas à API. A autenticação por segredo compartilhado não implementa OAuth por usuário ou cliente. [Especificação de autorização MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
 
 ## Contêiner
 

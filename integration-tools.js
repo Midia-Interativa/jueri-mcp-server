@@ -63,7 +63,7 @@ function uploadData(field, files) {
   return form;
 }
 
-function registerIntegrationTools(server, api, requestSignal, log, enabledEndpoints) {
+function registerIntegrationTools(server, api, log, enabledEndpoints, requestSignal) {
   for (const endpoint of enabledEndpoints) {
     const { method, path, summary, queryFields, requiredBodyFields, upload, file } = endpoint;
     const readOnly = method === "GET";
@@ -93,9 +93,9 @@ function registerIntegrationTools(server, api, requestSignal, log, enabledEndpoi
         `${method} ${path} da API Jueri.`,
         file ? "Retorna o PDF codificado em base64." : "",
       ].filter(Boolean).join(" "),
-      inputSchema: alias?.inputSchema ?? inputSchema,
+      inputSchema: z.object(alias?.inputSchema ?? inputSchema),
       annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly },
-    }, async (args, extra) => {
+    }, async (args, ctx) => {
       try {
         const url = path.replace(/\{([^}]+)\}/g, (_, name) => encodeURIComponent(String(args[name])));
         const files = upload === "imagem" ? [args.imagem] : args.fotos_adicionais;
@@ -103,7 +103,7 @@ function registerIntegrationTools(server, api, requestSignal, log, enabledEndpoi
         const params = alias
           ? Object.fromEntries(Object.entries(args).filter(([key, value]) => key !== "id" && value != null && value !== ""))
           : args.query;
-        const signal = AbortSignal.any([requestSignal, extra.signal]);
+        const signal = requestSignal ? AbortSignal.any([requestSignal, ctx.mcpReq.signal]) : ctx.mcpReq.signal;
         const result = await api.request({ method, url, params, data, file, signal });
         const mask = readOnly && (path === "/webhook" || path === "/webhook/{id}") ? omitWebhookSecrets : null;
         return { content: [{ type: "text", text: JSON.stringify(result ?? null, mask, 2) }] };

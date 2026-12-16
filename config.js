@@ -34,6 +34,9 @@ function readConfig(env = process.env) {
   const base = parseUrl(env.JUERI_BASE_URL || "https://jueri.com.br/sis", "JUERI_BASE_URL");
   const tenantId = integer(env, "JUERI_CLIENTE_SISTEMA", 1, 1, Number.MAX_SAFE_INTEGER);
 
+  const protocolMode = env.MCP_PROTOCOL_MODE ?? "dual";
+  if (!["dual", "modern"].includes(protocolMode)) throw new Error("MCP_PROTOCOL_MODE deve ser dual ou modern.");
+
   const allowedOrigins = new Set();
   for (const value of (env.MCP_ALLOWED_ORIGINS ?? "").split(",").map(item => item.trim()).filter(Boolean)) {
     const url = parseUrl(value, "MCP_ALLOWED_ORIGINS");
@@ -46,6 +49,7 @@ function readConfig(env = process.env) {
     apiToken,
     sharedSecret,
     allowedOrigins,
+    protocolMode,
     readTools: env.MCP_READ_TOOLS === undefined ? null : toolSet(env.MCP_READ_TOOLS),
     writeTools: toolSet(env.MCP_WRITE_TOOLS),
     host: env.HOST || "127.0.0.1",

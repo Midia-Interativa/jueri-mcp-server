@@ -2,8 +2,7 @@ const assert = require("node:assert/strict");
 const { once } = require("node:events");
 const http = require("node:http");
 const test = require("node:test");
-const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
-const { StreamableHTTPClientTransport } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
+const { Client, StreamableHTTPClientTransport } = require("@modelcontextprotocol/client");
 const { endpoints } = require("./integration-tools");
 const { version } = require("./package.json");
 const { readConfig } = require("./config");
@@ -27,7 +26,7 @@ const legacyTools = [
   "listar_pedidos", "buscar_pedido",
 ];
 
-test("MCP exposes the integration catalog and relays authorized requests to company 1", async t => {
+async function verifyIntegration(t, era) {
   const requests = [];
   const fakeJueri = http.createServer(async (req, res) => {
     const chunks = [];
@@ -74,16 +73,22 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   const headers = { Authorization: authHeader, "Content-Type": "application/json" };
   const rejected = await fetch(url, { method: "POST" });
   assert.equal(rejected.status, 401);
+  assert.equal((await fetch(url, {
+    method: "POST", headers: { ...headers, Authorization: "Bearer mock-jueri-token" },
+  })).status, 401);
   assert.equal((await fetch(url, { method: "POST", headers: { ...headers, Origin: "https://other.example" } })).status, 403);
   assert.equal((await fetch(url, { method: "POST", headers, body: "{broken" })).status, 400);
   assert.equal((await fetch(url, { method: "GET", headers })).status, 405);
   assert.equal((await fetch(`${base}/readyz`)).status, 200);
 
-  const client = new Client({ name: "mock-client", version });
+  const client = new Client({ name: "mock-client", version }, {
+    versionNegotiation: { mode: era === "modern" ? { pin: "2026-07-28" } : "legacy" },
+  });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(url, {
     requestInit: { headers: { Authorization: authHeader } },
   }));
+  assert.equal(client.getProtocolEra(), era);
   const { tools } = await client.listTools();
   assert.equal(tools.length, readEndpoints.length + allowedWrites.length);
   const actual = new Set(tools.map(tool => tool.name));
@@ -104,7 +109,7 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   const call = (name, args) => client.callTool({ name, arguments: args });
   assert.equal((await call("post_pedido", { dados: { id: 42 } })).isError, true);
   assert.equal((await call("buscar_peca", { id: "invalid" })).isError, true);
-  assert.equal((await call("post_produto", { confirmar: true })).isError, true);
+  await assert.rejects(call("post_produto", { confirmar: true }), /Tool post_produto not found/);
   for (const field of ["dados", "query"]) {
     const invalid = await call("post_pedido", { confirmar: true, [field]: { _method: "reserved" } });
     assert.equal(invalid.isError, true);
@@ -159,7 +164,11 @@ test("MCP exposes the integration catalog and relays authorized requests to comp
   drain();
   assert.equal((await fetch(`${base}/readyz`)).status, 503);
   assert.equal((await fetch(url, { method: "POST", headers })).status, 503);
-});
+}
+
+for (const era of ["modern", "legacy"]) {
+  test(`${era} MCP exposes the integration catalog and relays authorized requests to company 1`, t => verifyIntegration(t, era));
+}
 
 test("startup validates credentials, tenant, upstream URL and allowed origins", () => {
   const env = { JUERI_TOKEN: "token", MCP_SHARED_SECRET: connectorSecret };
@@ -171,6 +180,7 @@ test("startup validates credentials, tenant, upstream URL and allowed origins", 
   }
   assert.throws(() => readConfig({ ...env, JUERI_CLIENTE_SISTEMA: "0" }), /JUERI_CLIENTE_SISTEMA/);
   assert.throws(() => readConfig({ ...env, JUERI_BASE_URL: "http://jueri.example" }), /HTTPS/);
+  assert.throws(() => readConfig({ ...env, MCP_PROTOCOL_MODE: "unknown" }), /MCP_PROTOCOL_MODE/);
   assert.throws(() => readConfig({ ...env, MCP_ALLOWED_ORIGINS: "https://mcp.example/path" }), /sem caminhos/);
   const config = readConfig({
     ...env, JUERI_BASE_URL: "https://api.example/sis///", JUERI_CLIENTE_SISTEMA: "42",
@@ -180,7 +190,7 @@ test("startup validates credentials, tenant, upstream URL and allowed origins", 
   assert.deepEqual([...config.allowedOrigins], ["https://mcp.example", "http://localhost:3000"]);
 });
 
-test("bounds concurrent work and cancels an upstream call at its deadline", async t => {
+test("bounds concurrent work and cancels an upstream call at its deadline", { timeout: 6000 }, async t => {
   let requestStarted;
   const started = new Promise(resolve => { requestStarted = resolve; });
   const upstream = http.createServer(() => requestStarted());
@@ -196,7 +206,7 @@ test("bounds concurrent work and cancels an upstream call at its deadline", asyn
   const { app } = createApp(config, () => {});
   const url = new URL("/mcp", await listen(http.createServer(app), t));
   const headers = { Authorization: authHeader, Origin: "https://connector.example" };
-  const client = new Client({ name: "mock-client", version });
+  const client = new Client({ name: "mock-client", version }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
 
@@ -215,6 +225,75 @@ test("bounds concurrent work and cancels an upstream call at its deadline", asyn
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name), ["get_status"]);
   assert(tools.every(tool => tool.annotations.readOnlyHint));
-  assert.equal((await client.callTool({ name: "post_pedido", arguments: { confirmar: true } })).isError, true);
-  assert.equal((await client.callTool({ name: "listar_pecas", arguments: {} })).isError, true);
+  await assert.rejects(client.callTool({ name: "post_pedido", arguments: { confirmar: true } }), /Tool post_pedido not found/);
+  await assert.rejects(client.callTool({ name: "listar_pecas", arguments: {} }), /Tool listar_pecas not found/);
+});
+
+test("July 2026 transport validates request metadata and can reject legacy handshakes", async t => {
+  const config = readConfig({
+    JUERI_TOKEN: "mock-jueri-token",
+    MCP_SHARED_SECRET: connectorSecret,
+    MCP_PROTOCOL_MODE: "modern",
+  });
+  const { app, close } = createApp(config, () => {});
+  t.after(close);
+  const url = new URL("/mcp", await listen(http.createServer(app), t));
+  const headers = {
+    Authorization: authHeader,
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
+  const modern = new Client({ name: "test-client", version }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+  t.after(() => modern.close());
+  await modern.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
+  assert.equal(modern.getProtocolEra(), "modern");
+  assert.equal((await modern.listTools()).tools.length, readEndpoints.length);
+
+  const legacy = new Client({ name: "test-client", version });
+  t.after(() => legacy.close());
+  await assert.rejects(legacy.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } })));
+
+  const mismatch = await fetch(url, {
+    method: "POST",
+    headers: { ...headers, "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "server/discover" },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 42, method: "tools/list",
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } },
+    }),
+  });
+  assert.equal(mismatch.status, 400);
+  assert.equal((await mismatch.json()).error.code, -32020);
+});
+
+test("a July 2026 client cancellation closes the upstream request", { timeout: 5000 }, async t => {
+  let markStarted;
+  let markClosed;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const closed = new Promise(resolve => { markClosed = resolve; });
+  const upstream = http.createServer((_req, res) => {
+    res.once("close", markClosed);
+    markStarted();
+  });
+  const config = readConfig({
+    JUERI_BASE_URL: await listen(upstream, t),
+    JUERI_TOKEN: "mock-jueri-token",
+    MCP_SHARED_SECRET: connectorSecret,
+  });
+  const { app, close } = createApp(config, () => {});
+  t.after(close);
+  const url = new URL("/mcp", await listen(http.createServer(app), t));
+  const client = new Client({ name: "test-client", version }, {
+    versionNegotiation: { mode: { pin: "2026-07-28" } },
+  });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: { Authorization: authHeader } },
+  }));
+  const controller = new AbortController();
+  const outcome = client.callTool({ name: "get_status" }, { signal: controller.signal })
+    .then(result => result.isError === true, () => true);
+  await started;
+  controller.abort();
+  assert.equal(await outcome, true);
+  await closed;
 });

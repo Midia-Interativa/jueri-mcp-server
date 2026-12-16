@@ -1,8 +1,8 @@
 const { randomUUID, createHash, timingSafeEqual } = require("node:crypto");
 const { createServer } = require("node:http");
 const express = require("express");
-const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
-const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
+const { createMcpHandler, McpServer } = require("@modelcontextprotocol/server");
+const { toNodeHandler } = require("@modelcontextprotocol/node");
 const { readConfig } = require("./config");
 const { createJueriClient } = require("./jueri-client");
 const { registerIntegrationTools, selectIntegrationEndpoints } = require("./integration-tools");
@@ -24,7 +24,21 @@ function createApp(config, logger = log) {
   const app = express();
   const api = createJueriClient(config);
   const enabledEndpoints = selectIntegrationEndpoints(config);
-  const bodyLimit = enabledEndpoints.some(endpoint => endpoint.upload) ? "35mb" : "1mb";
+  const maxRequestBodySize = (enabledEndpoints.some(endpoint => endpoint.upload) ? 35 : 1) * 1024 * 1024;
+  const handler = createMcpHandler(({ requestInfo }) => {
+    const server = new McpServer({ name, version }, { capabilities: { tools: {} } });
+    const requestId = requestInfo?.headers.get("x-request-id");
+    const requestLog = (event, fields) => logger(event, { requestId, ...fields });
+    registerIntegrationTools(server, api, requestLog, enabledEndpoints, requestInfo?.signal);
+    return server;
+  }, {
+    legacy: config.protocolMode === "modern" ? "reject" : "stateless",
+    maxSubscriptions: 0,
+    maxRequestBodySize,
+    onerror: () => logger("mcp_handler_error"),
+    logger: { warn: () => logger("mcp_sdk_warning"), error: () => logger("mcp_sdk_error") },
+  });
+  const nodeHandler = toNodeHandler(handler, { maxRequestBodySize, onerror: () => logger("mcp_adapter_error") });
   const expectedAuth = digest(`Bearer ${config.sharedSecret}`);
   let ready = true;
   let activeRequests = 0;
@@ -61,23 +75,12 @@ function createApp(config, logger = log) {
     activeRequests++;
     res.once("close", () => { activeRequests--; });
     next();
-  }, express.json({ limit: bodyLimit, inflate: false }), async (req, res) => {
+  }, express.json({ limit: maxRequestBodySize, inflate: false }), async (req, res) => {
     if (!req.body || Array.isArray(req.body) || typeof req.body !== "object") {
       return rpcError(res, 400, "Expected one JSON-RPC message");
     }
-    const controller = new AbortController();
-    const server = new McpServer({ name, version });
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-
-    res.once("close", () => {
-      controller.abort();
-      server.close().catch(() => logger("mcp_close_failed", { requestId: res.locals.requestId }));
-    });
-
-    const requestLog = (event, fields) => logger(event, { requestId: res.locals.requestId, ...fields });
-    registerIntegrationTools(server, api, controller.signal, requestLog, enabledEndpoints);
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
+    req.headers["x-request-id"] = res.locals.requestId;
+    await nodeHandler(req, res, req.body);
   });
 
   app.all("/mcp", (_req, res) => {
@@ -94,11 +97,11 @@ function createApp(config, logger = log) {
     return rpcError(res, 500, "Internal server error");
   });
 
-  return { app, drain: () => { ready = false; } };
+  return { app, drain: () => { ready = false; }, close: () => handler.close() };
 }
 
 function start(config) {
-  const { app, drain } = createApp(config);
+  const { app, drain, close } = createApp(config);
   const http = createServer({ headersTimeout: 10000, requestTimeout: 60000, keepAliveTimeout: 5000 }, app);
   http.on("error", error => {
     log("http_server_error", { code: error.code });
@@ -115,7 +118,10 @@ function start(config) {
 
     const timeout = setTimeout(() => http.closeAllConnections(), 30000);
     timeout.unref();
-    http.close(() => clearTimeout(timeout));
+    http.close(() => {
+      clearTimeout(timeout);
+      close().catch(() => log("mcp_close_failed"));
+    });
   }
 
   process.once("SIGTERM", () => stop("SIGTERM"));
